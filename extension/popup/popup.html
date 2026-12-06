@@ -16,9 +16,18 @@
           <option value="en">English</option>
         </select>
       </label>
+      <label class="field">
+        <span data-popup-placement-label></span>
+        <select data-popup-placement>
+          <option value="float" data-popup-placement-float></option>
+          <option value="embedded" data-popup-placement-embedded></option>
+        </select>
+      </label>
+      <button class="button" type="button" data-popup-reset-position></button>
       <p class="status" data-popup-status></p>
     </main>
     <script src="../shared/i18n.js"></script>
+    <script src="../shared/panel-layout.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>
