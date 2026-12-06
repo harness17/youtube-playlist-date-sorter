@@ -26,6 +26,8 @@
       titleDesc: 'タイトル Z-A',
       durationAsc: '短い動画から',
       durationDesc: '長い動画から',
+      viewsDesc: '再生回数の多い順',
+      viewsAsc: '再生回数の少ない順',
       sort: '並び替え',
       sorting: '並び替え中...',
       next: '次の動画へ',
@@ -45,6 +47,12 @@
           ? `${total}件の投稿日を取得中...`
           : `${total}件の投稿日を取得中... ${completed}/${total}`;
       },
+      fetchingViewsPhase: '再生回数を取得中',
+      fetchingViewsStatus(total, completed) {
+        return completed == null
+          ? `${total}件の再生回数を取得中...`
+          : `${total}件の再生回数を取得中... ${completed}/${total}`;
+      },
       sortingPhase: '表示を並び替え中',
       summary(count, order, sortKind, known, failed, stats, debug) {
         const detail = failed
@@ -57,9 +65,19 @@
         if (sortKind === 'duration') {
           return `${count}件を${order === 'duration-desc' ? '長い動画から' : '短い動画から'}順に準備済み。`;
         }
+        if (sortKind === 'views') {
+          const viewsDetail = failed
+            ? ` 失敗: HTTP ${stats.httpError}, 回数なし ${stats.noViews}, 通信 ${stats.networkError}。`
+            : '';
+          return `${count}件を再生回数の${order === 'views-desc' ? '多い' : '少ない'}順に準備済み。再生回数取得 ${known}/${count}。${viewsDetail}${last}`;
+        }
         return `${count}件を${order === 'desc' ? '新しい' : '古い'}投稿日順に準備済み。投稿日取得 ${known}/${count}。${detail}${last}`;
       },
       unknownDate: '日付不明',
+      unknownViews: '回数不明',
+      viewCount(count) {
+        return `${count.toLocaleString('ja-JP')}回`;
+      },
       badge(index, detail, order) {
         const suffix = detail ? ` ${detail}` : '';
         if (order === 'title-asc' || order === 'title-desc') {
@@ -67,6 +85,9 @@
         }
         if (order === 'duration-asc' || order === 'duration-desc') {
           return `時間順 #${index}${suffix}`;
+        }
+        if (order === 'views-asc' || order === 'views-desc') {
+          return `再生回数順 #${index}${suffix}`;
         }
         return `投稿日順 #${index}${suffix}`;
       },
@@ -95,6 +116,8 @@
       titleDesc: 'Title Z-A',
       durationAsc: 'Shortest first',
       durationDesc: 'Longest first',
+      viewsDesc: 'Most viewed first',
+      viewsAsc: 'Least viewed first',
       sort: 'Sort',
       sorting: 'Sorting...',
       next: 'Next video',
@@ -114,6 +137,12 @@
           ? `Fetching publish dates for ${total} videos...`
           : `Fetching publish dates for ${total} videos... ${completed}/${total}`;
       },
+      fetchingViewsPhase: 'Fetching view counts',
+      fetchingViewsStatus(total, completed) {
+        return completed == null
+          ? `Fetching view counts for ${total} videos...`
+          : `Fetching view counts for ${total} videos... ${completed}/${total}`;
+      },
       sortingPhase: 'Sorting the visible list',
       summary(count, order, sortKind, known, failed, stats, debug) {
         const detail = failed
@@ -126,9 +155,19 @@
         if (sortKind === 'duration') {
           return `${count} videos ready in ${order === 'duration-desc' ? 'longest' : 'shortest'} first order.`;
         }
+        if (sortKind === 'views') {
+          const viewsDetail = failed
+            ? ` Failed: HTTP ${stats.httpError}, no view count ${stats.noViews}, network ${stats.networkError}.`
+            : '';
+          return `${count} videos ready in ${order === 'views-desc' ? 'most' : 'least'} viewed first order. View counts fetched ${known}/${count}.${viewsDetail}${last}`;
+        }
         return `${count} videos ready in ${order === 'desc' ? 'newest' : 'oldest'} publish-date order. Dates fetched ${known}/${count}.${detail}${last}`;
       },
       unknownDate: 'unknown date',
+      unknownViews: 'unknown views',
+      viewCount(count) {
+        return `${count.toLocaleString('en-US')} views`;
+      },
       badge(index, detail, order) {
         const suffix = detail ? ` ${detail}` : '';
         if (order === 'title-asc' || order === 'title-desc') {
@@ -136,6 +175,9 @@
         }
         if (order === 'duration-asc' || order === 'duration-desc') {
           return `Duration order #${index}${suffix}`;
+        }
+        if (order === 'views-asc' || order === 'views-desc') {
+          return `Views order #${index}${suffix}`;
         }
         return `Publish order #${index}${suffix}`;
       },

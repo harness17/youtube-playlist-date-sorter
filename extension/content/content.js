@@ -31,7 +31,8 @@
     autoAdvance: true,
     sortedItems: [],
     dateByVideoId: Object.create(null),
-    fetchStats: { ok: 0, httpError: 0, noDate: 0, networkError: 0 },
+    viewsByVideoId: Object.create(null),
+    fetchStats: { ok: 0, httpError: 0, noDate: 0, noViews: 0, networkError: 0 },
     lastFetchDebug: '',
     loading: false,
     progress: { current: 0, total: 0, phaseKey: '' },
@@ -209,6 +210,10 @@
       const durationDesc = order.querySelector('option[value="duration-desc"]');
       if (durationAsc) durationAsc.textContent = t('durationAsc');
       if (durationDesc) durationDesc.textContent = t('durationDesc');
+      const viewsDesc = order.querySelector('option[value="views-desc"]');
+      const viewsAsc = order.querySelector('option[value="views-asc"]');
+      if (viewsDesc) viewsDesc.textContent = t('viewsDesc');
+      if (viewsAsc) viewsAsc.textContent = t('viewsAsc');
       if (order.value !== state.order) order.value = state.order;
     }
     if (sortButton) sortButton.textContent = state.loading ? t('sorting') : t('sort');
@@ -273,6 +278,8 @@
           <option value="title-desc"></option>
           <option value="duration-asc"></option>
           <option value="duration-desc"></option>
+          <option value="views-desc"></option>
+          <option value="views-asc"></option>
         </select>
         <div class="ytpds-row">
           <button class="ytpds-button" type="button" data-ytpds-sort></button>
@@ -313,11 +320,11 @@
         state.reorderGaveUp = false;
         state.reorderTimestamps = [];
         clearSavedOrderRetries();
-        if (needsPublishDatesForCurrentItems()) {
+        if (needsVideoMetadataForCurrentItems()) {
           refreshSortedItems();
           return;
         }
-        state.sortedItems = sorter.sortItems(state.sortedItems, state.dateByVideoId, state.order);
+        state.sortedItems = sortWithCachedMetadata(state.sortedItems);
         applyCachedSortVisualOrder('selected order');
         saveSortState();
         setSummaryStatus();
@@ -676,11 +683,14 @@
 
   function buildSummaryText() {
     const sortKind = sorter.getSortKind(state.order);
-    const known =
-      sortKind === 'publish'
-        ? state.sortedItems.filter((item) => state.dateByVideoId[item.videoId]).length
-        : state.sortedItems.length;
-    const failed = state.fetchStats.httpError + state.fetchStats.noDate + state.fetchStats.networkError;
+    let known = state.sortedItems.length;
+    if (sortKind === 'publish') {
+      known = state.sortedItems.filter((item) => state.dateByVideoId[item.videoId]).length;
+    } else if (sortKind === 'views') {
+      known = state.sortedItems.filter((item) => Number.isFinite(state.viewsByVideoId[item.videoId])).length;
+    }
+    const missing = sortKind === 'views' ? state.fetchStats.noViews : state.fetchStats.noDate;
+    const failed = state.fetchStats.httpError + missing + state.fetchStats.networkError;
     const debug =
       state.lastFetchDebug && failed && !state.lastFetchDebug.startsWith('visual ')
         ? state.lastFetchDebug
@@ -738,15 +748,20 @@
     }
 
     state.lastFetchDebug = '';
-    state.fetchStats = { ok: 0, httpError: 0, noDate: 0, networkError: 0 };
-    if (requiresPublishDates()) {
-      updateProgress('fetchingPhase', 0, items.length);
-      state.statusRenderer = () => t('fetchingStatus', items.length);
+    state.fetchStats = { ok: 0, httpError: 0, noDate: 0, noViews: 0, networkError: 0 };
+    if (requiresVideoMetadata()) {
+      const viewsSort = sorter.getSortKind(state.order) === 'views';
+      const phaseKey = viewsSort ? 'fetchingViewsPhase' : 'fetchingPhase';
+      const statusKey = viewsSort ? 'fetchingViewsStatus' : 'fetchingStatus';
+      updateProgress(phaseKey, 0, items.length);
+      state.statusRenderer = () => t(statusKey, items.length);
       renderStatus();
-      await fetchDates(items);
+      // View counts keep growing, so an explicit "Sort" in views order always
+      // refetches them; publish dates never change and stay cached.
+      await fetchVideoMetadata(items, { refreshViews: viewsSort, phaseKey, statusKey });
     }
     updateProgress('sortingPhase', items.length, items.length);
-    state.sortedItems = sorter.sortItems(items, state.dateByVideoId, state.order);
+    state.sortedItems = sortWithCachedMetadata(items);
     state.badgesEnabled = true;
     clearSavedOrderRetries();
     state.visualMode = 'sorted';
@@ -806,15 +821,22 @@
     return items;
   }
 
-  function requiresPublishDates() {
-    return sorter.getSortKind(state.order) === 'publish';
+  function requiresVideoMetadata() {
+    const kind = sorter.getSortKind(state.order);
+    return kind === 'publish' || kind === 'views';
   }
 
-  function needsPublishDatesForCurrentItems() {
-    return (
-      requiresPublishDates() &&
-      state.sortedItems.some((item) => !state.dateByVideoId[item.videoId])
-    );
+  function needsVideoMetadataForCurrentItems() {
+    const kind = sorter.getSortKind(state.order);
+    if (kind === 'publish') return state.sortedItems.some((item) => !state.dateByVideoId[item.videoId]);
+    if (kind === 'views') {
+      return state.sortedItems.some((item) => !Number.isFinite(state.viewsByVideoId[item.videoId]));
+    }
+    return false;
+  }
+
+  function sortWithCachedMetadata(items) {
+    return sorter.sortItems(items, state.dateByVideoId, state.order, state.viewsByVideoId);
   }
 
   function delay(ms) {
@@ -914,25 +936,32 @@
     return Boolean(element && element.scrollHeight > element.clientHeight + 20);
   }
 
-  async function fetchDates(items) {
+  // One watch-page fetch yields both the publish date and the view count, so
+  // switching between date and views order later needs no extra requests.
+  async function fetchVideoMetadata(items, options) {
+    const { refreshViews, phaseKey, statusKey } = options;
     let cursor = 0;
     let completed = 0;
     async function worker() {
       while (cursor < items.length) {
         const item = items[cursor++];
-        if (!state.dateByVideoId[item.videoId]) {
-          state.dateByVideoId[item.videoId] = await fetchPublishDate(item.videoId);
+        const hasDate = Boolean(state.dateByVideoId[item.videoId]);
+        if (!hasDate || refreshViews) {
+          const metadata = await fetchWatchMetadata(item.videoId);
+          if (metadata.date) state.dateByVideoId[item.videoId] = metadata.date;
+          else if (!hasDate) state.dateByVideoId[item.videoId] = null;
+          if (Number.isFinite(metadata.views)) state.viewsByVideoId[item.videoId] = metadata.views;
         }
         completed += 1;
-        updateProgress('fetchingPhase', completed, items.length);
-        state.statusRenderer = () => t('fetchingStatus', items.length, completed);
+        updateProgress(phaseKey, completed, items.length);
+        state.statusRenderer = () => t(statusKey, items.length, completed);
         renderStatus();
       }
     }
     await Promise.all(Array.from({ length: FETCH_CONCURRENCY }, () => worker()));
   }
 
-  async function fetchPublishDate(videoId) {
+  async function fetchWatchMetadata(videoId) {
     const url = new URL('/watch', location.origin);
     url.searchParams.set('v', videoId);
     url.searchParams.set('hl', 'en');
@@ -948,21 +977,26 @@
       if (!response.ok) {
         state.fetchStats.httpError += 1;
         state.lastFetchDebug = `${videoId} HTTP ${response.status}`;
-        return null;
+        return { date: null, views: null };
       }
       const html = await response.text();
       const date = sorter.extractPublishDateFromHtml(html);
+      const views = sorter.extractViewCountFromHtml(html);
       if (date) {
         state.fetchStats.ok += 1;
       } else {
         state.fetchStats.noDate += 1;
         state.lastFetchDebug = `${videoId} no date, ${html.length} bytes, title=${extractHtmlTitle(html)}`;
       }
-      return date;
+      if (!Number.isFinite(views)) {
+        state.fetchStats.noViews += 1;
+        if (date) state.lastFetchDebug = `${videoId} no view count, ${html.length} bytes`;
+      }
+      return { date, views };
     } catch (error) {
       state.fetchStats.networkError += 1;
       state.lastFetchDebug = `${videoId} ${error && error.name ? error.name : 'network error'}`;
-      return null;
+      return { date: null, views: null };
     }
   }
 
@@ -1708,6 +1742,7 @@
       order: state.order,
       sortedItems: state.sortedItems,
       dateByVideoId: Object.assign({}, state.dateByVideoId),
+      viewsByVideoId: Object.assign({}, state.viewsByVideoId),
       savedAt: Date.now(),
     });
   }
@@ -1725,6 +1760,10 @@
     const sortKind = sorter.getSortKind(state.order);
     if (sortKind === 'title') return item.title || item.videoId;
     if (sortKind === 'duration') return '';
+    if (sortKind === 'views') {
+      const views = state.viewsByVideoId[item.videoId];
+      return Number.isFinite(views) ? t('viewCount', views) : t('unknownViews');
+    }
     return state.dateByVideoId[item.videoId] || t('unknownDate');
   }
 
@@ -1818,6 +1857,7 @@
     state.order = sorter.normalizeSortOrder(saved.order);
     state.sortedItems = saved.sortedItems;
     state.dateByVideoId = Object.assign(Object.create(null), saved.dateByVideoId || {});
+    state.viewsByVideoId = Object.assign(Object.create(null), saved.viewsByVideoId || {});
     state.badgesEnabled = true;
     const select = state.panel && state.panel.querySelector('[data-ytpds-order]');
     if (select) select.value = state.order;
