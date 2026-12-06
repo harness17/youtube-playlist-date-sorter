@@ -341,17 +341,21 @@ assert.equal(i18n.translate('en', 'truncated', 300), ' Processed up to the 300-i
 assert.equal(i18n.translate('ja', 'loadingStatus'), '全ての項目を読み込んでいます...');
 assert.deepEqual(chromeManifest.content_scripts[0].matches, ['https://www.youtube.com/*']);
 assert.deepEqual(firefoxManifest.content_scripts[0].matches, ['https://www.youtube.com/*']);
-assert.equal(chromeManifest.version, '0.2.3');
-assert.equal(firefoxManifest.version, '0.2.3');
+assert.equal(chromeManifest.version, '0.2.4');
+assert.equal(firefoxManifest.version, '0.2.4');
 assert.equal(chromeManifest.name, '__MSG_extName__');
 assert.equal(chromeManifest.description, '__MSG_extDescription__');
 assert.equal(chromeManifest.default_locale, 'ja');
 assert.equal(chromeManifest.action.default_title, '__MSG_actionTitle__');
 assert.equal(firefoxManifest.default_locale, 'ja');
 assert.equal(jaLocale.extName.message, 'YouTube Playlist Date Sorter');
-assert.match(jaLocale.extDescription.message, /投稿日順・タイトル順・再生時間順/);
+assert.match(jaLocale.extDescription.message, /投稿日順・タイトル順・再生時間順・再生回数順/);
 assert.equal(enLocale.extName.message, 'YouTube Playlist Date Sorter');
-assert.match(enLocale.extDescription.message, /publish date, title, or duration/);
+assert.match(enLocale.extDescription.message, /publish date, title, duration, or view count/);
+// Chrome Web Store rejects a summary (manifest description) over 132 characters.
+for (const locale of [jaLocale, enLocale]) {
+  assert.ok(locale.extDescription.message.length <= 132, `extDescription too long: ${locale.extDescription.message.length}`);
+}
 assert.equal(firefoxManifest.browser_specific_settings.gecko.id, 'youtube-playlist-date-sorter@harness');
 assert.deepEqual(
   firefoxManifest.browser_specific_settings.gecko.data_collection_permissions.required,
