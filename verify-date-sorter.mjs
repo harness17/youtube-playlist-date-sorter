@@ -79,7 +79,7 @@ assert.match(
 );
 assert.match(
   contentScript,
-  /state\.sortedItems = sorter\.sortItems\(state\.sortedItems, state\.dateByVideoId, state\.order\)[\s\S]*?applyCachedSortVisualOrder\('selected order'\);/
+  /state\.sortedItems = sortWithCachedMetadata\(state\.sortedItems\);[\s\S]*?applyCachedSortVisualOrder\('selected order'\);/
 );
 assert.match(
   contentScript,
@@ -363,9 +363,61 @@ assert.match(contentScript, /option value="duration-asc"/);
 assert.match(contentScript, /option value="duration-desc"/);
 assert.doesNotMatch(contentScript, /option value="added-/);
 assert.doesNotMatch(contentScript, /extractAddedDateFromRow/);
-assert.match(contentScript, /function requiresPublishDates\(\)/);
-assert.match(contentScript, /function needsPublishDatesForCurrentItems\(\)/);
-assert.match(contentScript, /if \(needsPublishDatesForCurrentItems\(\)\) \{\s*refreshSortedItems\(\);\s*return;\s*\}/);
+assert.match(contentScript, /function requiresVideoMetadata\(\)/);
+assert.match(contentScript, /function needsVideoMetadataForCurrentItems\(\)/);
+assert.match(contentScript, /if \(needsVideoMetadataForCurrentItems\(\)\) \{\s*refreshSortedItems\(\);\s*return;\s*\}/);
+// View-count sort: exact counts come from the watch HTML (same fetch as the
+// publish date); unknown counts sort last in both directions.
+assert.equal(sorter.extractViewCountFromHtml('{"allowRatings":true,"viewCount":"11023","author":"x"}'), 11023);
+assert.equal(sorter.extractViewCountFromHtml('var s = "{\\"viewCount\\":\\"42\\"}";'), 42);
+assert.equal(sorter.extractViewCountFromHtml('"viewCountText":{"simpleText":"1.2M views"}'), null);
+assert.equal(sorter.extractViewCountFromHtml('"viewCount":"99999999999999999999"'), null);
+assert.equal(sorter.extractViewCountFromHtml(''), null);
+assert.equal(sorter.normalizeSortOrder('views-desc'), 'views-desc');
+assert.equal(sorter.normalizeSortOrder('views-asc'), 'views-asc');
+assert.equal(sorter.getSortKind('views-desc'), 'views');
+const viewItems = [
+  { videoId: 'mid', title: 'mid', originalIndex: 0 },
+  { videoId: 'none', title: 'none', originalIndex: 1 },
+  { videoId: 'top', title: 'top', originalIndex: 2 },
+  { videoId: 'low', title: 'low', originalIndex: 3 },
+  { videoId: 'zero', title: 'zero', originalIndex: 4 },
+  { videoId: 'tie', title: 'tie', originalIndex: 5 },
+];
+const viewCounts = { mid: 500, top: 90000, low: 12, zero: 0, tie: 500 };
+assert.deepEqual(
+  sorter.sortItems(viewItems, {}, 'views-desc', viewCounts).map((item) => item.videoId),
+  ['top', 'mid', 'tie', 'low', 'zero', 'none']
+);
+assert.deepEqual(
+  sorter.sortItems(viewItems, {}, 'views-asc', viewCounts).map((item) => item.videoId),
+  ['zero', 'low', 'mid', 'tie', 'top', 'none']
+);
+assert.deepEqual(
+  sorter.sortItems(viewItems, {}, 'views-desc').map((item) => item.videoId),
+  ['mid', 'none', 'top', 'low', 'zero', 'tie']
+);
+assert.match(contentScript, /option value="views-desc"/);
+assert.match(contentScript, /option value="views-asc"/);
+assert.match(contentScript, /const views = sorter\.extractViewCountFromHtml\(html\);/);
+// Counts go stale, so a Sort click in views order refetches; dates stay cached.
+assert.match(contentScript, /await fetchVideoMetadata\(items, \{ refreshViews: viewsSort, phaseKey, statusKey \}\);/);
+assert.match(contentScript, /if \(!hasDate \|\| refreshViews\) \{/);
+assert.match(contentScript, /viewsByVideoId: Object\.assign\(\{\}, state\.viewsByVideoId\),/);
+assert.match(contentScript, /state\.viewsByVideoId = Object\.assign\(Object\.create\(null\), saved\.viewsByVideoId \|\| \{\}\);/);
+for (const language of ['ja', 'en']) {
+  for (const key of ['viewsDesc', 'viewsAsc', 'fetchingViewsPhase', 'unknownViews']) {
+    assert.ok(i18n.translate(language, key), `${language}.${key}`);
+  }
+}
+assert.equal(i18n.translate('ja', 'viewCount', 12345), '12,345回');
+assert.equal(i18n.translate('en', 'viewCount', 12345), '12,345 views');
+assert.equal(i18n.translate('ja', 'badge', 3, '12,345回', 'views-desc'), '再生回数順 #3 12,345回');
+assert.equal(i18n.translate('en', 'badge', 3, '12,345 views', 'views-asc'), 'Views order #3 12,345 views');
+assert.match(
+  i18n.translate('ja', 'summary', 10, 'views-desc', 'views', 9, 1, { httpError: 0, noDate: 0, noViews: 1, networkError: 0 }, ''),
+  /再生回数の多い順に準備済み。再生回数取得 9\/10。 失敗: HTTP 0, 回数なし 1/
+);
 assert.doesNotMatch(readFileSync('extension/shared/date-sorter.js', 'utf8'), /extractAddedDateFromText/);
 assert.doesNotMatch(readFileSync('extension/shared/i18n.js', 'utf8'), /visibleOrderFallback|addedAsc|addedDesc/);
 // Ad guard: skip advance logic during pre-roll/mid-roll ads

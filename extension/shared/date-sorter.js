@@ -139,6 +139,19 @@
     return null;
   }
 
+  // videoDetails / microformat carry the exact count as a digit string; the
+  // abbreviated "1.2M views" text in the list DOM is too coarse to sort by and
+  // is absent from the watch-page playlist panel.
+  function extractViewCountFromHtml(html) {
+    if (!html) return null;
+    // The optional backslashes also accept the copy embedded as an escaped
+    // JSON string inside inline scripts.
+    const match = normalizeHtmlForDateSearch(html).match(/\\?"viewCount\\?"\s*:\s*\\?"(\d+)\\?"/);
+    if (!match) return null;
+    const count = Number(match[1]);
+    return Number.isSafeInteger(count) ? count : null;
+  }
+
   function normalizeHtmlForDateSearch(html) {
     return String(html)
       .replace(/\\u0022|\\x22|&quot;/g, '"')
@@ -177,6 +190,7 @@
     if (order === 'desc') return 'desc';
     if (order === 'title-asc' || order === 'title-desc') return order;
     if (order === 'duration-asc' || order === 'duration-desc') return order;
+    if (order === 'views-asc' || order === 'views-desc') return order;
     return 'asc';
   }
 
@@ -184,15 +198,17 @@
     const normalized = normalizeSortOrder(order);
     if (normalized === 'title-asc' || normalized === 'title-desc') return 'title';
     if (normalized === 'duration-asc' || normalized === 'duration-desc') return 'duration';
+    if (normalized === 'views-asc' || normalized === 'views-desc') return 'views';
     if (normalized === 'native') return 'native';
     return 'publish';
   }
 
-  function sortItems(items, dateByVideoId, order) {
+  function sortItems(items, dateByVideoId, order, viewsByVideoId) {
     const normalized = normalizeSortOrder(order);
     const kind = getSortKind(normalized);
     if (kind === 'title') return sortItemsByTitle(items, normalized);
     if (kind === 'duration') return sortItemsByDuration(items, normalized);
+    if (kind === 'views') return sortItemsByViews(items, viewsByVideoId || {}, normalized);
     return sortItemsByPublishDate(items, dateByVideoId, normalized);
   }
 
@@ -230,6 +246,21 @@
     });
   }
 
+  function sortItemsByViews(items, viewsByVideoId, order) {
+    const multiplier = order === 'views-desc' ? -1 : 1;
+    return [...items].sort((a, b) => {
+      const aViews = viewsByVideoId[a.videoId];
+      const bViews = viewsByVideoId[b.videoId];
+      // Unknown counts (members-only, premieres, fetch failures) go last in both
+      // directions, matching how unknown publish dates are handled.
+      const aUnknown = !Number.isFinite(aViews);
+      const bUnknown = !Number.isFinite(bViews);
+      if (aUnknown !== bUnknown) return aUnknown ? 1 : -1;
+      if (!aUnknown && aViews !== bViews) return (aViews - bViews) * multiplier;
+      return a.originalIndex - b.originalIndex;
+    });
+  }
+
   function sortItemsByTitle(items, order) {
     const multiplier = order === 'title-desc' ? -1 : 1;
     return [...items].sort((a, b) => {
@@ -262,6 +293,7 @@
     buildWatchUrl,
     extractPlaylistItemsFromDocument,
     extractPublishDateFromHtml,
+    extractViewCountFromHtml,
     findNextVideoId,
     getPlaylistIdFromUrl,
     getVideoIdFromUrl,
@@ -273,5 +305,6 @@
     sortItemsByDuration,
     sortItemsByPublishDate,
     sortItemsByTitle,
+    sortItemsByViews,
   };
 });
