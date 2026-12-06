@@ -5,6 +5,7 @@ import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const sorter = require('./extension/shared/date-sorter.js');
 const i18n = require('./extension/shared/i18n.js');
+const layout = require('./extension/shared/panel-layout.js');
 
 const html = readFileSync('fixtures/watch-page.html', 'utf8');
 const contentScript = readFileSync('extension/content/content.js', 'utf8');
@@ -49,22 +50,23 @@ assert.match(
   contentScript,
   /state\.autoAdvance = !state\.autoAdvance;[\s\S]*?saveSettings\(\);[\s\S]*?attachEndedHandler\(\);/
 );
+// Settings writes merge into the stored object so the popup and content
+// script never drop each other's keys (placement / position / collapse).
 assert.match(
   contentScript,
-  /panelCollapsed: state\.panelCollapsed,\s*autoAdvance: state\.autoAdvance,/
+  /\.\.\.\(saved \|\| \{\}\),\s*language: state\.language,\s*panelCollapsed: state\.panelCollapsed,\s*autoAdvance: state\.autoAdvance,\s*panelPlacement: state\.panelPlacement,\s*panelPosition: state\.panelPosition,/
 );
 assert.match(
   contentScript,
-  /const autoAdvanceChanged = nextAutoAdvance !== state\.autoAdvance;[\s\S]*?!languageChanged && !collapsedChanged && !autoAdvanceChanged/
+  /const autoAdvanceChanged = nextAutoAdvance !== state\.autoAdvance;[\s\S]*?!languageChanged &&\s*!collapsedChanged &&\s*!autoAdvanceChanged &&\s*!placementChanged &&\s*!positionChanged/
 );
 assert.match(
   popupScript,
   /autoAdvance:\s*!settings \|\| typeof settings\.autoAdvance !== 'boolean' \? true : settings\.autoAdvance/
 );
-assert.match(
-  popupScript,
-  /panelCollapsed: saved\.panelCollapsed,\s*autoAdvance: saved\.autoAdvance,/
-);
+assert.match(popupScript, /const settings = \{ \.\.\.saved, \.\.\.patch \};/);
+assert.match(popupScript, /updateSettings\(\{ language: i18n\.normalizeLanguage\(event\.target\.value\) \}, 'saved'\)/);
+assert.match(popupScript, /updateSettings\(\{ panelPosition: null \}, 'positionReset'\)/);
 assert.match(contentScript, /mutations\.some\(shouldReapplyForMutation\)/);
 assert.match(contentScript, /function shouldReapplyForMutation/);
 assert.match(contentScript, /function scheduleSavedOrderRetries/);
@@ -394,5 +396,135 @@ assert.match(contentScript, /if \(nextVideoId\) \{[\s\S]*?state\.navigatingNext 
 assert.match(contentScript, /clearSortState/);
 assert.match(readFileSync('extension/shared/date-sorter.js', 'utf8'), /window\.__YT_PDS__ = api/);
 assert.match(readFileSync('extension/shared/i18n.js', 'utf8'), /window\.__YT_PDS_I18N__ = api/);
+
+// Panel layout: placement defaults to floating; embedding is opt-in.
+assert.equal(layout.normalizePlacement(undefined), 'float');
+assert.equal(layout.normalizePlacement('embedded'), 'embedded');
+assert.equal(layout.normalizePlacement('bogus'), 'float');
+assert.match(contentScript, /panelPlacement: 'float',/);
+// The collapsed icon is the extension icon itself, inlined so no
+// web_accessible_resources entry is needed.
+assert.ok(
+  contentCss.includes(`url('data:image/png;base64,${readFileSync('extension/icons/icon128.png').toString('base64')}')`),
+  'collapsed icon must match extension/icons/icon128.png'
+);
+// One shared rule paints the icon on both the floating icon and the embedded
+// trigger, and hover states must not use the `background` shorthand.
+assert.equal((contentCss.match(/data:image\/png;base64,/g) || []).length, 1);
+assert.match(contentCss, /\.ytpds-icon-button,\s*\.ytpds-trigger \{[^}]*background-image: url\('data:image\/png;base64,/);
+assert.doesNotMatch(contentCss, /\.ytpds-trigger[^{]*\{[^}]*background:/);
+assert.doesNotMatch(contentScript, /SORT_ICON_SVG/);
+assert.match(contentCss, /\.ytpds-icon-button \{\s*width: 44px;\s*height: 44px;/);
+assert.equal(layout.normalizePosition(null), null);
+assert.equal(layout.normalizePosition({ corner: 'zz', x: 1, y: 1 }), null);
+assert.equal(layout.normalizePosition({ corner: 'br', x: NaN, y: 1 }), null);
+assert.deepEqual(layout.normalizePosition({ corner: 'tl', x: -5, y: 12 }), { corner: 'tl', x: 0, y: 12 });
+assert.ok(layout.samePosition(null, undefined));
+assert.ok(layout.samePosition({ corner: 'br', x: 1, y: 2 }, { corner: 'br', x: 1, y: 2 }));
+assert.ok(!layout.samePosition({ corner: 'br', x: 1, y: 2 }, null));
+// Nearest corner + offset from that corner.
+assert.deepEqual(
+  layout.positionFromRect({ left: 900, top: 650, width: 36, height: 36 }, 1000, 700),
+  { corner: 'br', x: 64, y: 14 }
+);
+assert.deepEqual(
+  layout.positionFromRect({ left: 20, top: 30, width: 36, height: 36 }, 1000, 700),
+  { corner: 'tl', x: 20, y: 30 }
+);
+assert.deepEqual(
+  layout.positionFromRect({ left: 20, top: 600, width: 260, height: 80 }, 1000, 700),
+  { corner: 'bl', x: 20, y: 20 }
+);
+// No saved position -> bottom-right default; other sides are 'auto'.
+assert.deepEqual(layout.floatStyle(null, 36, 36, 1000, 700), {
+  left: 'auto',
+  right: '16px',
+  top: 'auto',
+  bottom: '16px',
+});
+// A position saved on a large window is clamped onto a smaller one.
+assert.deepEqual(layout.floatStyle({ corner: 'tl', x: 1500, y: 900 }, 260, 300, 800, 600), {
+  left: '532px',
+  right: 'auto',
+  top: '292px',
+  bottom: 'auto',
+});
+// Popover: below and right-aligned with the trigger, flipped above near the bottom.
+assert.deepEqual(
+  layout.popoverPosition({ left: 900, right: 940, top: 100, bottom: 140 }, 260, 300, 1000, 700),
+  { left: 680, top: 146 }
+);
+assert.deepEqual(
+  layout.popoverPosition({ left: 900, right: 940, top: 560, bottom: 600 }, 260, 300, 1000, 700),
+  { left: 680, top: 254 }
+);
+assert.deepEqual(
+  layout.popoverPosition({ left: 10, right: 50, top: 100, bottom: 140 }, 260, 300, 1000, 700),
+  { left: 8, top: 146 }
+);
+// Embed anchor: skips YouTube's hidden header copies, picks the visible one,
+// and on /watch lands just before the overflow menu (#end-actions).
+function fakeEl(props) {
+  const el = { id: '', children: [], visible: true, ...props };
+  el.querySelector = (selector) => (props.query ? props.query[selector] || null : null);
+  el.closest = (selector) => (props.closestMatch && selector.includes(props.closestMatch) ? {} : null);
+  return el;
+}
+const endActions = fakeEl({ id: 'end-actions' });
+const hiddenActions = fakeEl({ visible: false, children: [fakeEl({ id: 'end-actions' })] });
+const visibleActions = fakeEl({ children: [fakeEl({ id: 'start-actions' }), endActions] });
+const watchDoc = {
+  querySelectorAll: (selector) =>
+    selector === 'ytd-playlist-panel-renderer'
+      ? [fakeEl({ query: { '#playlist-actions': hiddenActions } }), fakeEl({ query: { '#playlist-actions': visibleActions } })]
+      : [],
+};
+const isVisible = (el) => el.visible;
+const watchAnchor = layout.findEmbedAnchor(watchDoc, '/watch', isVisible);
+assert.equal(watchAnchor.parent, visibleActions);
+assert.equal(watchAnchor.before, endActions);
+assert.equal(watchAnchor.kind, 'watch');
+assert.equal(
+  layout.findEmbedAnchor({ querySelectorAll: () => [fakeEl({ query: { '#playlist-actions': hiddenActions } })] }, '/watch', isVisible),
+  null
+);
+const hiddenFlex = fakeEl({ visible: false, closestMatch: 'yt-page-header-view-model' });
+const strayFlex = fakeEl({});
+const headerFlex = fakeEl({ closestMatch: 'yt-page-header-view-model' });
+const playlistDoc = {
+  querySelectorAll: (selector) => (selector === 'yt-flexible-actions-view-model' ? [hiddenFlex, strayFlex, headerFlex] : []),
+};
+const playlistAnchor = layout.findEmbedAnchor(playlistDoc, '/playlist', isVisible);
+assert.equal(playlistAnchor.parent, headerFlex);
+assert.equal(playlistAnchor.before, null);
+assert.equal(layout.findEmbedAnchor(playlistDoc, '/results', isVisible), null);
+// Wiring: layout module is loaded before content.js in both manifests and the popup.
+for (const manifest of [chromeManifest, firefoxManifest]) {
+  assert.deepEqual(manifest.content_scripts[0].js, [
+    'shared/date-sorter.js',
+    'shared/i18n.js',
+    'shared/panel-layout.js',
+    'content/content.js',
+  ]);
+  assert.deepEqual(manifest.permissions, ['storage']);
+  assert.deepEqual(manifest.host_permissions, ['https://www.youtube.com/*']);
+  assert.equal(manifest.web_accessible_resources, undefined);
+}
+assert.match(readFileSync('extension/popup/popup.html', 'utf8'), /shared\/panel-layout\.js/);
+assert.match(readFileSync('extension/shared/panel-layout.js', 'utf8'), /window\.__YT_PDS_LAYOUT__ = api/);
+assert.match(contentScript, /if \(!sorter \|\| !i18n \|\| !layout\) return;/);
+// Clicks on the in-header trigger must not reach YouTube's playlist-panel toggle.
+assert.match(contentScript, /trigger\.addEventListener\('click', \(event\) => \{[\s\S]*?event\.stopPropagation\(\);/);
+// Pointer capture must sit on the grabbed icon/header: capturing on the panel
+// retargets the click and the collapsed icon would never expand.
+assert.match(contentScript, /captureTarget\.setPointerCapture\(event\.pointerId\);/);
+assert.doesNotMatch(contentScript, /panel\.setPointerCapture\(/);
+assert.match(contentScript, /event\.preventDefault\(\);\s*captureTarget\.setPointerCapture\(event\.pointerId\);/);
+assert.match(contentScript, /if \(event\.type === 'pointerup'\) followPointer\(drag, event\);/);
+for (const language of ['ja', 'en']) {
+  for (const key of ['close', 'openPanel', 'dragHint']) {
+    assert.ok(i18n.translate(language, key), `${language}.${key}`);
+  }
+}
 
 console.log('date sorter verification passed');

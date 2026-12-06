@@ -15,10 +15,112 @@
   font-size: 13px;
 }
 
+.ytpds-panel[hidden],
+.ytpds-panel [hidden] {
+  display: none !important;
+}
+
+/* Collapsed floating state is only the extension icon: no card chrome around it. */
 .ytpds-panel-collapsed {
   width: auto;
-  min-width: 172px;
-  padding: 8px 10px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ytpds-panel:not(.ytpds-panel-popover) .ytpds-header {
+  cursor: grab;
+  touch-action: none;
+}
+
+.ytpds-panel.ytpds-dragging,
+.ytpds-panel.ytpds-dragging .ytpds-header,
+.ytpds-panel.ytpds-dragging .ytpds-icon-button {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.ytpds-icon-button,
+.ytpds-trigger {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 0;
+  border: 0;
+  /* icons/icon128.png inlined as a data URI: loading the file from a content
+     script would need web_accessible_resources, which also lets any site
+     detect the extension. verify-date-sorter.mjs keeps the two in sync. */
+  background-color: transparent;
+  background-image: url('data:image/png;base64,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');
+  background-position: center;
+  background-repeat: no-repeat;
+  cursor: pointer;
+}
+
+.ytpds-icon-button {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  background-size: contain;
+  filter: drop-shadow(0 2px 6px rgba(15, 23, 42, 0.3));
+  cursor: grab;
+  opacity: 0.85;
+  transition: opacity 120ms ease;
+}
+
+.ytpds-icon-button:hover,
+.ytpds-icon-button:focus-visible {
+  opacity: 1;
+}
+
+/* A 40px hit area matches YouTube's icon buttons in the playlist action rows;
+   the icon itself is drawn smaller so it sits at the same visual weight. */
+.ytpds-trigger {
+  width: 40px;
+  height: 40px;
+  margin: 0 2px;
+  border-radius: 50%;
+  background-size: 28px 28px;
+}
+
+/* background-color only: the shorthand would drop the icon image. */
+.ytpds-trigger:hover {
+  background-color: var(--yt-spec-badge-chip-background, rgba(0, 0, 0, 0.05));
+}
+
+.ytpds-trigger[aria-expanded='true'] {
+  background-color: var(--yt-spec-10-percent-layer, rgba(0, 0, 0, 0.1));
+}
+
+/* The playlist page header sits on a dark artwork backdrop with white overlay buttons. */
+.ytpds-trigger.ytpds-trigger-playlist {
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+.ytpds-trigger.ytpds-trigger-playlist:hover,
+.ytpds-trigger.ytpds-trigger-playlist[aria-expanded='true'] {
+  background-color: rgba(255, 255, 255, 0.2);
+}
+
+.ytpds-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: none;
+  width: 8px;
+  height: 8px;
+  box-sizing: border-box;
+  border: 1.5px solid #ffffff;
+  border-radius: 50%;
+  background: #0f766e;
+}
+
+.ytpds-indicator-on .ytpds-dot {
+  display: block;
 }
 
 .ytpds-header {

@@ -1,7 +1,8 @@
 (function () {
   const sorter = window.__YT_PDS__;
   const i18n = window.__YT_PDS_I18N__;
-  if (!sorter || !i18n) return;
+  const layout = window.__YT_PDS_LAYOUT__;
+  if (!sorter || !i18n || !layout) return;
 
   const MAX_ITEMS = 300;
   const FETCH_CONCURRENCY = 4;
@@ -13,12 +14,20 @@
   const CACHED_APPLY_TIMEOUT_MS = 30000;
   const CACHED_APPLY_STEP_MS = 500;
   const SETTINGS_KEY = 'ytpds:settings';
+  // How long to wait for YouTube to render the playlist header before falling
+  // back to the floating icon; avoids a float-then-embed flash on page load.
+  const EMBED_GRACE_MS = 3000;
+  const EMBED_SYNC_DEBOUNCE_MS = 200;
+  const DRAG_THRESHOLD_PX = 4;
   const PLAYLIST_ROW_SELECTOR =
     'ytd-playlist-panel-video-renderer, ytd-playlist-panel-video-wrapper-renderer, ytd-playlist-video-renderer, ytd-rich-item-renderer, yt-lockup-view-model';
   const state = {
     order: 'asc',
     language: 'ja',
     panelCollapsed: false,
+    panelPlacement: 'float',
+    panelPosition: null,
+    settingsLoaded: false,
     autoAdvance: true,
     sortedItems: [],
     dateByVideoId: Object.create(null),
@@ -45,6 +54,15 @@
     statusRenderer: null,
     panelObserver: null,
     panelRemovalTimer: 0,
+    trigger: null,
+    embedActive: false,
+    embedPending: true,
+    embedGraceUntil: Date.now() + EMBED_GRACE_MS,
+    embedSyncTimer: 0,
+    popoverOpen: false,
+    fallbackExpanded: false,
+    drag: null,
+    suppressClick: false,
     reorderTimestamps: [],
     reorderGaveUp: false,
     navigatingNext: false,
@@ -91,6 +109,16 @@
     const node = state.panel && state.panel.querySelector('[data-ytpds-status]');
     if (node) node.textContent = state.statusRenderer ? state.statusRenderer() : t('ready');
     renderDebug();
+    refreshIndicators();
+  }
+
+  // The dot on the compact icon / embedded trigger is the only hint left once
+  // the panel is out of sight, so it tracks "a sort is applied on this page".
+  function refreshIndicators() {
+    const active = state.badgesEnabled && hasActiveSort();
+    const icon = state.panel && state.panel.querySelector('[data-ytpds-icon]');
+    if (icon) icon.classList.toggle('ytpds-indicator-on', active);
+    if (state.trigger) state.trigger.classList.toggle('ytpds-indicator-on', active);
   }
 
   function setStatusKey(key, ...args) {
@@ -147,12 +175,23 @@
     const sortButton = state.panel.querySelector('[data-ytpds-sort]');
     const nextButton = state.panel.querySelector('[data-ytpds-next]');
     const autoButton = state.panel.querySelector('[data-ytpds-auto]');
+    const iconButton = state.panel.querySelector('[data-ytpds-icon]');
+    const header = state.panel.querySelector('[data-ytpds-drag]');
     if (title) title.textContent = t('title');
     if (collapseButton) {
-      const label = state.panelCollapsed ? t('expand') : t('minimize');
+      const label = state.embedActive ? t('close') : isFloatCollapsed() ? t('expand') : t('minimize');
       collapseButton.textContent = label;
       collapseButton.setAttribute('aria-label', label);
-      collapseButton.setAttribute('aria-expanded', String(!state.panelCollapsed));
+      collapseButton.setAttribute('aria-expanded', String(!isFloatCollapsed()));
+    }
+    if (iconButton) {
+      iconButton.setAttribute('aria-label', t('openPanel'));
+      iconButton.title = `${t('openPanel')} / ${t('dragHint')}`;
+    }
+    if (header) header.title = state.embedActive ? '' : t('dragHint');
+    if (state.trigger) {
+      state.trigger.setAttribute('aria-label', t('openPanel'));
+      state.trigger.title = t('openPanel');
     }
     if (order) {
       order.setAttribute('aria-label', t('orderLabel'));
@@ -187,6 +226,9 @@
           if (!isSupportedPlaylistPage()) {
             if (state.panel) state.panel.remove();
             state.panel = null;
+            removeTrigger();
+            state.popoverOpen = false;
+            state.embedActive = false;
           }
         }, 1000);
       } else if (state.panel && !document.contains(state.panel)) {
@@ -206,10 +248,19 @@
       state.panel = null;
     }
 
+    // A freshly created panel waits for the header again, so returning to a
+    // playlist page does not flash the floating icon before the trigger mounts.
+    if (state.panelPlacement === 'embedded' && !state.embedActive) {
+      state.embedPending = true;
+      state.embedGraceUntil = Date.now() + EMBED_GRACE_MS;
+    }
     const panel = document.createElement('section');
     panel.className = 'ytpds-panel';
     panel.innerHTML = `
-      <div class="ytpds-header">
+      <div class="ytpds-header" data-ytpds-drag>
+        <button class="ytpds-icon-button" type="button" data-ytpds-icon hidden>
+          <span class="ytpds-dot"></span>
+        </button>
         <p class="ytpds-title" data-ytpds-title></p>
         <button class="ytpds-collapse" type="button" data-ytpds-collapse></button>
       </div>
@@ -242,10 +293,14 @@
     `;
 
     panel.querySelector('[data-ytpds-collapse]').addEventListener('click', () => {
-      state.panelCollapsed = !state.panelCollapsed;
-      updatePanelCollapsedUi();
-      saveSettings();
+      if (state.embedActive) {
+        setPopoverOpen(false);
+        return;
+      }
+      setFloatCollapsed(true);
     });
+    panel.querySelector('[data-ytpds-icon]').addEventListener('click', () => setFloatCollapsed(false));
+    attachDragHandlers(panel);
     panel.querySelector('[data-ytpds-order]').addEventListener('change', (event) => {
       const nextOrder = sorter.normalizeSortOrder(event.target.value);
       state.order = nextOrder;
@@ -282,14 +337,273 @@
     updatePanelCollapsedUi();
     refreshPanelText();
     updateLoadingUi();
+    scheduleEmbedSync(0);
+  }
+
+  // Three presentations share one panel element:
+  // - embedded: hidden until the in-header trigger opens it as a popover
+  // - floating expanded: the full panel at the saved corner offset
+  // - floating collapsed: just the round icon at that offset
+  // In embedded mode the floating icon is only a fallback (e.g. the user just
+  // collapsed YouTube's playlist panel), so it starts as the icon regardless of
+  // the saved float preference and expands only for this page view.
+  function isFloatCollapsed() {
+    if (state.embedActive) return false;
+    if (state.panelPlacement === 'embedded') return !state.fallbackExpanded;
+    return state.panelCollapsed;
   }
 
   function updatePanelCollapsedUi() {
     if (!state.panel) return;
-    state.panel.classList.toggle('ytpds-panel-collapsed', state.panelCollapsed);
-    const body = state.panel.querySelector('[data-ytpds-body]');
-    if (body) body.hidden = state.panelCollapsed;
+    const panel = state.panel;
+    const collapsed = isFloatCollapsed();
+    panel.classList.toggle('ytpds-panel-collapsed', collapsed);
+    panel.classList.toggle('ytpds-panel-popover', state.embedActive);
+    // Stay hidden until the saved placement is known, otherwise an embedded-mode
+    // user sees the floating default flash before settings arrive.
+    panel.hidden =
+      !state.settingsLoaded || state.embedPending || (state.embedActive && !state.popoverOpen);
+    const body = panel.querySelector('[data-ytpds-body]');
+    if (body) body.hidden = collapsed;
+    const title = panel.querySelector('[data-ytpds-title]');
+    if (title) title.hidden = collapsed;
+    const collapseButton = panel.querySelector('[data-ytpds-collapse]');
+    if (collapseButton) collapseButton.hidden = collapsed;
+    const iconButton = panel.querySelector('[data-ytpds-icon]');
+    if (iconButton) iconButton.hidden = !collapsed;
+    if (state.trigger) state.trigger.setAttribute('aria-expanded', String(state.popoverOpen));
     refreshPanelText();
+    positionPanel();
+  }
+
+  function setFloatCollapsed(collapsed) {
+    if (state.panelPlacement === 'embedded') {
+      state.fallbackExpanded = !collapsed;
+      updatePanelCollapsedUi();
+      return;
+    }
+    state.panelCollapsed = collapsed;
+    updatePanelCollapsedUi();
+    saveSettings();
+  }
+
+  function viewportSize() {
+    const root = document.documentElement;
+    return {
+      width: (root && root.clientWidth) || window.innerWidth,
+      height: (root && root.clientHeight) || window.innerHeight,
+    };
+  }
+
+  function positionPanel() {
+    const panel = state.panel;
+    if (!panel || panel.hidden || state.drag) return;
+    const viewport = viewportSize();
+    if (state.embedActive) {
+      if (!state.trigger || !state.trigger.isConnected) return;
+      const pos = layout.popoverPosition(
+        state.trigger.getBoundingClientRect(),
+        panel.offsetWidth,
+        panel.offsetHeight,
+        viewport.width,
+        viewport.height
+      );
+      Object.assign(panel.style, { left: `${pos.left}px`, top: `${pos.top}px`, right: 'auto', bottom: 'auto' });
+      return;
+    }
+    Object.assign(
+      panel.style,
+      layout.floatStyle(state.panelPosition, panel.offsetWidth, panel.offsetHeight, viewport.width, viewport.height)
+    );
+  }
+
+  function isRendered(element) {
+    if (!element || !element.isConnected) return false;
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function ensureTrigger() {
+    if (state.trigger) return state.trigger;
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'ytpds-trigger';
+    trigger.setAttribute('aria-haspopup', 'dialog');
+    trigger.innerHTML = '<span class="ytpds-dot"></span>';
+    trigger.addEventListener('click', (event) => {
+      // Clicks inside the watch-page playlist header bubble up to YouTube's
+      // own handler, which would collapse/expand the playlist panel.
+      event.preventDefault();
+      event.stopPropagation();
+      setPopoverOpen(!state.popoverOpen);
+    });
+    state.trigger = trigger;
+    refreshPanelText();
+    refreshIndicators();
+    return trigger;
+  }
+
+  function removeTrigger() {
+    if (state.trigger) state.trigger.remove();
+  }
+
+  function setPopoverOpen(open) {
+    const next = Boolean(open && state.embedActive);
+    if (next === state.popoverOpen) return;
+    state.popoverOpen = next;
+    updatePanelCollapsedUi();
+    if (!next && state.trigger && state.panel && state.panel.contains(document.activeElement)) {
+      state.trigger.focus();
+    }
+  }
+
+  function scheduleEmbedSync(delay = EMBED_SYNC_DEBOUNCE_MS) {
+    if (state.embedSyncTimer) return;
+    state.embedSyncTimer = setTimeout(() => {
+      state.embedSyncTimer = 0;
+      syncEmbed();
+    }, delay);
+  }
+
+  // Keeps exactly one trigger in the visible playlist header, or falls back to
+  // the floating icon when no header can host it (layout change, collapsed
+  // panel, YouTube DOM update), so the controls never become unreachable.
+  function syncEmbed() {
+    if (!state.panel || !isSupportedPlaylistPage()) return;
+    const wantEmbed = state.panelPlacement === 'embedded';
+    if (wantEmbed && state.embedActive && isRendered(state.trigger)) {
+      if (state.popoverOpen) positionPanel();
+      return;
+    }
+    const anchor = wantEmbed ? layout.findEmbedAnchor(document, location.pathname, isRendered) : null;
+    if (anchor) {
+      const trigger = ensureTrigger();
+      const misplaced =
+        trigger.parentElement !== anchor.parent || (anchor.before && trigger.nextSibling !== anchor.before);
+      if (misplaced) anchor.parent.insertBefore(trigger, anchor.before);
+      trigger.classList.toggle('ytpds-trigger-playlist', anchor.kind === 'playlist');
+    } else {
+      removeTrigger();
+      // Losing the header mid-session is usually an SPA re-render; give it the
+      // same grace as a fresh load before showing the floating icon.
+      if (wantEmbed && state.embedActive) state.embedGraceUntil = Date.now() + EMBED_GRACE_MS;
+    }
+    const nextActive = Boolean(anchor);
+    const nextPending = wantEmbed && !anchor && Date.now() < state.embedGraceUntil;
+    if (nextActive !== state.embedActive || nextPending !== state.embedPending) {
+      state.embedActive = nextActive;
+      state.embedPending = nextPending;
+      if (!nextActive) state.popoverOpen = false;
+      if (nextActive) state.fallbackExpanded = false;
+      updatePanelCollapsedUi();
+    }
+    if (nextPending) scheduleEmbedSync(300);
+  }
+
+  function attachDragHandlers(panel) {
+    panel.addEventListener('pointerdown', (event) => {
+      if (state.embedActive || event.button !== 0) return;
+      const handle = event.target.closest('[data-ytpds-drag]');
+      if (!handle) return;
+      // The minimize button keeps its click; the collapsed icon is both the
+      // drag handle and the expand button, told apart by DRAG_THRESHOLD_PX.
+      if (event.target.closest('button, select') && !event.target.closest('[data-ytpds-icon]')) return;
+      const rect = panel.getBoundingClientRect();
+      // Capture on the grabbed element, not the panel: capturing on the panel
+      // retargets the follow-up click to it and the icon never expands.
+      const captureTarget = event.target.closest('[data-ytpds-icon]') || handle;
+      state.drag = {
+        captureTarget,
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        left: rect.left,
+        top: rect.top,
+        moved: false,
+      };
+      // Without this the browser starts a native drag on the icon button and
+      // ends our gesture with pointercancel instead of pointerup.
+      event.preventDefault();
+      captureTarget.setPointerCapture(event.pointerId);
+    });
+    panel.addEventListener('dragstart', (event) => {
+      if (!state.embedActive) event.preventDefault();
+    });
+    const followPointer = (drag, event) => {
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      if (!drag.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+      drag.moved = true;
+      panel.classList.add('ytpds-dragging');
+      const viewport = viewportSize();
+      const left = Math.min(Math.max(drag.left + dx, 0), Math.max(0, viewport.width - panel.offsetWidth));
+      const top = Math.min(Math.max(drag.top + dy, 0), Math.max(0, viewport.height - panel.offsetHeight));
+      Object.assign(panel.style, { left: `${left}px`, top: `${top}px`, right: 'auto', bottom: 'auto' });
+    };
+    panel.addEventListener('pointermove', (event) => {
+      const drag = state.drag;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      followPointer(drag, event);
+    });
+    const endDrag = (event) => {
+      const drag = state.drag;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      // Coalesced or sparse pointermove events can leave the panel short of
+      // where the pointer was released, so settle on the release point.
+      if (event.type === 'pointerup') followPointer(drag, event);
+      state.drag = null;
+      panel.classList.remove('ytpds-dragging');
+      if (drag.captureTarget.hasPointerCapture(event.pointerId)) {
+        drag.captureTarget.releasePointerCapture(event.pointerId);
+      }
+      if (!drag.moved) return;
+      const viewport = viewportSize();
+      state.panelPosition = layout.positionFromRect(panel.getBoundingClientRect(), viewport.width, viewport.height);
+      // The click that follows a drag must not toggle the panel.
+      state.suppressClick = true;
+      setTimeout(() => {
+        state.suppressClick = false;
+      }, 0);
+      positionPanel();
+      saveSettings();
+    };
+    panel.addEventListener('pointerup', endDrag);
+    panel.addEventListener('pointercancel', endDrag);
+    panel.addEventListener(
+      'click',
+      (event) => {
+        if (!state.suppressClick) return;
+        state.suppressClick = false;
+        event.preventDefault();
+        event.stopPropagation();
+      },
+      true
+    );
+  }
+
+  function attachPopoverDismissHandlers() {
+    document.addEventListener(
+      'pointerdown',
+      (event) => {
+        if (!state.popoverOpen) return;
+        const target = event.target;
+        if (state.panel && state.panel.contains(target)) return;
+        if (state.trigger && state.trigger.contains(target)) return;
+        setPopoverOpen(false);
+      },
+      true
+    );
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && state.popoverOpen) setPopoverOpen(false);
+    });
+    window.addEventListener('resize', () => positionPanel());
+    window.addEventListener(
+      'scroll',
+      () => {
+        if (state.popoverOpen) positionPanel();
+      },
+      { capture: true, passive: true }
+    );
   }
 
   function ensurePanelObserver() {
@@ -300,6 +614,9 @@
         state.panel = null;
         ensurePanel();
       }
+      // YouTube mutates the DOM constantly; the debounce plus syncEmbed's fast
+      // path keep this to one rect read per window while the trigger is live.
+      scheduleEmbedSync();
     });
     state.panelObserver.observe(document.documentElement, { childList: true, subtree: true });
   }
@@ -1305,9 +1622,13 @@
     const saved = await storageGet(SETTINGS_KEY);
     state.language = i18n.normalizeLanguage(saved && saved.language);
     state.panelCollapsed = Boolean(saved && saved.panelCollapsed);
+    state.panelPlacement = layout.normalizePlacement(saved && saved.panelPlacement);
+    state.panelPosition = layout.normalizePosition(saved && saved.panelPosition);
     state.autoAdvance =
       !saved || typeof saved.autoAdvance !== 'boolean' ? true : saved.autoAdvance;
+    state.settingsLoaded = true;
     ensurePanel();
+    syncEmbed();
     updatePanelCollapsedUi();
     refreshPanelText();
     if (state.badgesEnabled && state.sortedItems.length > 0) {
@@ -1316,10 +1637,16 @@
   }
 
   async function saveSettings() {
+    // Merge into what is stored so keys written by the popup (or a newer
+    // version) are not dropped by this tab's copy of the settings.
+    const saved = await storageGet(SETTINGS_KEY);
     await storageSet(SETTINGS_KEY, {
+      ...(saved || {}),
       language: state.language,
       panelCollapsed: state.panelCollapsed,
       autoAdvance: state.autoAdvance,
+      panelPlacement: state.panelPlacement,
+      panelPosition: state.panelPosition,
     });
   }
 
@@ -1342,14 +1669,29 @@
         typeof changed.newValue.autoAdvance !== 'boolean'
           ? true
           : changed.newValue.autoAdvance;
+      const nextPlacement = layout.normalizePlacement(changed.newValue.panelPlacement);
+      const nextPosition = layout.normalizePosition(changed.newValue.panelPosition);
       const languageChanged = nextLanguage !== state.language;
       const collapsedChanged = nextPanelCollapsed !== state.panelCollapsed;
       const autoAdvanceChanged = nextAutoAdvance !== state.autoAdvance;
-      if (!languageChanged && !collapsedChanged && !autoAdvanceChanged) return;
+      const placementChanged = nextPlacement !== state.panelPlacement;
+      const positionChanged = !layout.samePosition(nextPosition, state.panelPosition);
+      if (
+        !languageChanged &&
+        !collapsedChanged &&
+        !autoAdvanceChanged &&
+        !placementChanged &&
+        !positionChanged
+      ) {
+        return;
+      }
       state.language = nextLanguage;
       state.panelCollapsed = nextPanelCollapsed;
       state.autoAdvance = nextAutoAdvance;
+      state.panelPlacement = nextPlacement;
+      state.panelPosition = nextPosition;
       ensurePanel();
+      if (placementChanged) syncEmbed();
       updatePanelCollapsedUi();
       refreshPanelText();
       if (state.badgesEnabled && state.sortedItems.length > 0) {
@@ -1601,6 +1943,7 @@
     if (urlChanged) {
       state.navigatingNext = false;
       state.lastUrl = location.href;
+      if (!state.embedActive) state.embedGraceUntil = Date.now() + EMBED_GRACE_MS;
     }
     if (pathChanged) {
       state.lastPathname = location.pathname;
@@ -1651,6 +1994,7 @@
 
   ensurePanel();
   ensurePanelObserver();
+  attachPopoverDismissHandlers();
   restoreSettings();
   attachSettingsChangeHandler();
   restoreSortState();
